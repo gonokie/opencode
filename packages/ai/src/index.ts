@@ -26,7 +26,6 @@ import { RequestExecutor } from "./route/executor.js"
 import { WebSocketPool } from "./route/transport/websocket-pool.js"
 import {
   AIError,
-  InvalidRequestError,
   LanguageModel,
   type TextResponse,
   type BaseRequest,
@@ -557,7 +556,7 @@ const scoped = <Self extends Effect.Effect<unknown, unknown, unknown> | Stream.S
 ) => (middleware === undefined ? self : withMiddleware(fromFetch(middleware))(self))
 
 const fileError = (message: string, cause: unknown) =>
-  new AIError({ reason: new InvalidRequestError({ message, cause }) })
+  new AIError({ reason: new AIError.InvalidRequest({ message, cause }) })
 
 /** `tool` from `@opencode/ai/effect`, with an `execute` that returns a value or a Promise and throws to fail. */
 export const tool = <
