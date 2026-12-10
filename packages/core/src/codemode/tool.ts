@@ -726,11 +726,19 @@ export const create = (options: {
       // cancel itself, so only the execute call's context is passed on.
       const phases =
         options.durable === undefined ? undefined : nestedPhases(options.durable, { ...context, codemode: true })
-      const collect = (index: number, executed: Result) => {
+      // A call's own warning, such as a shell command its timeout stopped, which the script may not return.
+      const warnings = yield* Ref.make<Array<string>>([])
+      const collect = (index: number, executed: Result, name: string) => {
         const outputFileParts = outputFiles(resultContent(executed))
-        return outputFileParts.length > 0
-          ? Ref.update(files, (items) => [...items, { index, files: outputFileParts }])
-          : Effect.void
+        const warning = executed.metadata?.warning
+        return Effect.all([
+          outputFileParts.length > 0
+            ? Ref.update(files, (items) => [...items, { index, files: outputFileParts }])
+            : Effect.void,
+          typeof warning === "string"
+            ? Ref.update(warnings, (items) => [...items, `- [${name}] ${warning}`])
+            : Effect.void,
+        ])
       }
       const settled = Effect.gen(function* () {
         const executed = yield* run.run().pipe(
@@ -787,7 +795,7 @@ export const create = (options: {
                     return Effect.void
                   }),
                 )
-                yield* collect(index, executed)
+                yield* collect(index, executed, name)
                 const metadata = rowMetadata(executed.metadata)
                 if (metadata !== undefined)
                   yield* record((items) => {
@@ -840,7 +848,7 @@ export const create = (options: {
                 if (settled === undefined || result.status !== "success") return
                 // The name the program called, so a namespaced tool that happens to be named edit or write records nothing.
                 yield* CodeModeDiffs.around(diffs, settled.name, settled.input, Effect.succeed(settled.result))
-                yield* collect(settled.index, settled.result)
+                yield* collect(settled.index, settled.result, settled.name)
               }),
             ),
           }),
@@ -868,7 +876,7 @@ export const create = (options: {
           .toSorted((left, right) => left.index - right.index)
           .flatMap((item) => item.files)
         const value: typeof ExecuteOutput.Type = {
-          output: formatResult(executed, toolCalls),
+          output: formatResult(executed, toolCalls, yield* Ref.get(warnings)),
           // A call's metadata is for the app, which reads it from the execute call's metadata.
           toolCalls: toolCalls.map(({ metadata: _, ...call }) => call),
           files: collected,
@@ -1497,7 +1505,7 @@ function capInput(input: Record<string, typeof Schema.Json.Type>, shown: { chars
   return Object.fromEntries(Object.entries(input).map(([key, value]) => [key, cap(value)]))
 }
 
-function formatResult(result: CodeMode.Result, calls: ReadonlyArray<ExecuteCall>) {
+function formatResult(result: CodeMode.Result, calls: ReadonlyArray<ExecuteCall>, notes: ReadonlyArray<string> = []) {
   const output = result.ok
     ? formatValue(result.value)
     : [
@@ -1507,10 +1515,11 @@ function formatResult(result: CodeMode.Result, calls: ReadonlyArray<ExecuteCall>
       ]
         .join("\n")
         .trim()
-  const warnings =
-    result.ok && result.warnings && result.warnings.length > 0
-      ? `Warnings:\n${result.warnings.map((item) => `- [${item.kind}] ${item.message}`).join("\n")}`
-      : undefined
+  const lines = [
+    ...(result.ok ? (result.warnings ?? []).map((item) => `- [${item.kind}] ${item.message}`) : []),
+    ...notes,
+  ]
+  const warnings = lines.length > 0 ? `Warnings:\n${lines.join("\n")}` : undefined
   const logs = result.logs && result.logs.length > 0 ? `Logs:\n${result.logs.join("\n")}` : undefined
   // A program that only logs returns undefined (sent as null); a "null" line before its logs says nothing.
   const value = result.ok && result.value === null && (warnings || logs) ? undefined : output

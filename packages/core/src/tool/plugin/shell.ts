@@ -32,6 +32,9 @@ import { toolFailure } from "../runtime.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
+// A Code Mode command's timeout stops it: there it never moves to the background.
+export const CODEMODE_TIMEOUT_MS = 10 * 60 * 1_000
+export const CODEMODE_MAX_TIMEOUT_MS = 2 * 60 * 60 * 1_000
 // How long a call the user interrupted waits for its stopped command to exit before settling with the output so far.
 const INTERRUPT_WAIT = "500 millis"
 
@@ -45,7 +48,7 @@ const OS =
       : process.platform === "linux"
         ? "Linux"
         : process.platform
-const description = (shell?: string, codeMode = false) =>
+const description = (shell?: string, codeMode = false, codeModeTimeout = false) =>
   [
     "Execute a shell command and return its output.",
     ...(shell ? [`Commands run on ${OS} using ${shell}.`] : []),
@@ -53,9 +56,9 @@ const description = (shell?: string, codeMode = false) =>
     "Prefer dedicated tools over shell commands when possible.",
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
     "Rely on automatic truncation unless filtering the output is more useful.",
-    // Code Mode has no timeout or background parameter.
+    // Code Mode has no background parameter, and no timeout without codemode_shell_timeout.
     ...(codeMode
-      ? ["Commands run until they exit."]
+      ? [codeModeTimeout ? "A command still running after its timeout is stopped." : "Commands run until they exit."]
       : [
           "Commands still running after their timeout move to the background.",
           "Background commands return immediately, and you will be notified when they complete.",
@@ -80,6 +83,13 @@ export const Input = Schema.Struct({
 
 const CodeModeInput = Schema.Struct(Struct.omit(Input.fields, ["timeout", "background"]))
 
+const CodeModeTimeoutInput = Schema.Struct({
+  ...CodeModeInput.fields,
+  timeout: Schema.optionalKey(NonNegativeInt).annotate({
+    description: `Stops the command after this many milliseconds (default ${CODEMODE_TIMEOUT_MS}, max ${CODEMODE_MAX_TIMEOUT_MS}).`,
+  }),
+})
+
 const StructuredOutput = Schema.Struct({
   shellID: Schema.optionalKey(Schema.String).annotate({
     description:
@@ -101,9 +111,23 @@ const StructuredOutput = Schema.Struct({
     description: "Process ID while the command is running in the background",
   }),
   wallTimeSeconds: Schema.Number.annotate({ description: "Seconds since the command started" }),
+  timedOut: Schema.optionalKey(Schema.Literal(true)).annotate({
+    description: "Present when the command was stopped at its timeout; output holds what it printed until then",
+  }),
   output: Schema.String.annotate({
     description:
       "Combined stdout and stderr as one string; there are no separate stdout or stderr fields. While shellID is present it is a notice instead, and the full output streams to fullOutputPath.",
+  }),
+})
+
+// A Code Mode command is never moved to the background, so its result is always final.
+const CodeModeOutput = Schema.Struct({
+  ...Struct.omit(StructuredOutput.fields, ["shellID", "pid"]),
+  fullOutputPath: Schema.optionalKey(Schema.String).annotate({
+    description: "File with the full output, when output was truncated",
+  }),
+  output: Schema.String.annotate({
+    description: "Combined stdout and stderr as one string; there are no separate stdout or stderr fields.",
   }),
 })
 
@@ -131,11 +155,12 @@ const resultMessages = (output: Output, timeout?: number) => {
   return [output.output || ShellResult.noOutput(output.exit), ...(notice ? [notice] : [])]
 }
 
-const toolResult = (output: Output, timeout?: number) => {
+const toolResult = (output: Output, timeout?: number, warning?: string) => {
   return {
     output: {
       ...Struct.omit(output, ["exit", "status", "truncated", "timeout"]),
       exitCode: output.exit ?? null,
+      ...(output.timeout ? { timedOut: true as const } : {}),
     },
     content: resultMessages(output, timeout).map((text) => ({
       type: "text" as const,
@@ -146,8 +171,18 @@ const toolResult = (output: Output, timeout?: number) => {
       ...ShellResult.metadata(output),
       ...(output.shellID !== undefined ? { shellID: output.shellID } : {}),
       ...(output.pid !== undefined ? { pid: output.pid } : {}),
+      // Code Mode lists it under the execute result's warnings, so the model sees it whatever the script returns.
+      ...(warning !== undefined ? { warning } : {}),
     },
   }
+}
+
+// What Code Mode tells the model about a command its timeout stopped.
+const timeoutWarning = (command: string, timeout: number) => {
+  const line = command.trim().split("\n")[0] ?? ""
+  const shown = line.length > 80 ? `${line.slice(0, 80)}…` : line
+  const limit = timeout >= CODEMODE_MAX_TIMEOUT_MS ? " (the maximum)" : ""
+  return `\`${shown}\` was stopped at its ${timeout / 1_000}-second timeout${limit}; its result has timedOut: true and the output so far.`
 }
 
 const wallTimeSeconds = (time: ShellSchema.Time, end: number) => Math.max(0, end - time.started) / 1_000
@@ -486,19 +521,24 @@ export const Plugin = {
       })
 
     // Spawns the command: everything decided once for the call is in the data it returns.
-    const start = (input: typeof Input.Type | typeof CodeModeInput.Type, context: Tool.Context) => {
-      // Code Mode input has no timeout or background parameter.
+    const start = (input: typeof Input.Type | typeof CodeModeTimeoutInput.Type, context: Tool.Context) => {
+      // Code Mode input has no background parameter.
       const background = "background" in input && input.background === true
-      // A background command's timeout stops it. A Code Mode command has no timeout and runs until it exits: only
-      // the script's own timeout moves the script, with the command, to the background. An automation's has no one
-      // to move it to, so it runs until it exits or the automation's time limit stops the program.
+      // A background command's timeout stops it, and so does a Code Mode command's: only the script's own timeout
+      // moves the script, with the command, to the background. Without codemode_shell_timeout a Code Mode command
+      // runs until it exits, or until an automation's time limit stops the program.
       const stops = background || context.codemode === true
-      // A direct call's foreground timeout of 0 falls back to the default, so it can't block until the command exits.
+      const codeModeTimeout = context.codemode === true && flags.current().codemode_shell_timeout.enabled
+      // A foreground or Code Mode timeout of 0 falls back to the default, so it can't block until the command exits.
       const requested = "timeout" in input ? input.timeout : undefined
-      const timeout = stops ? (requested ?? 0) : requested || DEFAULT_TIMEOUT_MS
+      const timeout = codeModeTimeout
+        ? Math.min(requested || CODEMODE_TIMEOUT_MS, CODEMODE_MAX_TIMEOUT_MS)
+        : stops
+          ? (requested ?? 0)
+          : requested || DEFAULT_TIMEOUT_MS
       const finalTimeout = { value: timeout }
-      // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the command
-      // and fails the call, and the command gets no job the session could move to the background or be told about.
+      // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the command,
+      // and the command gets no job the session could move to the background or be told about.
       const timeoutBackgrounds = !stops && context.automation === undefined
       // The data, as soon as the command exists: an interrupt delivered as start returns would otherwise leave the
       // command running with nothing to wait on or cancel it.
@@ -647,7 +687,13 @@ export const Plugin = {
         const output = yield* (entry === undefined ? reconnect(data) : settle(data, entry, context, timeout)).pipe(
           Effect.ensuring(release(data.shellID)),
         )
-        return toolResult(output, timeout.value)
+        return toolResult(
+          output,
+          timeout.value,
+          context.codemode === true && "timeout" in output && output.timeout
+            ? timeoutWarning(data.command, timeout.value)
+            : undefined,
+        )
       }).pipe(
         // Shell spans, including the job that waits for a backgrounded command, name the call that started them.
         Effect.annotateSpans({
@@ -669,8 +715,6 @@ export const Plugin = {
           if (started === undefined) {
             const output = yield* restore(finished(shell, info))
             yield* shell.release(info.id).pipe(Effect.ignore)
-            if (output.timeout)
-              return yield* new ToolFailure({ message: resultMessages(output, finalTimeout.value).join("\n\n") })
             return output
           }
           const { job, settled } = started
@@ -769,7 +813,7 @@ export const Plugin = {
 
     // The JSON a durable call saves; a resumed one is checked before it is trusted.
     const decodeData = Schema.decodeUnknownOption(DurableData)
-    const execute = Tool.durable<typeof Input.Type | typeof CodeModeInput.Type, typeof StructuredOutput, Data>({
+    const execute = Tool.durable<typeof Input.Type | typeof CodeModeTimeoutInput.Type, typeof StructuredOutput, Data>({
       start,
       wait: (data, context) =>
         Option.match(decodeData(data), {
@@ -794,6 +838,7 @@ export const Plugin = {
       .transform((editor) => {
         // Named in both the direct and the Code Mode description, so a model knows the shell either way.
         const shellName = ShellSelect.name(runSync(compatibleShell))
+        const codeModeTimeout = flags.current().codemode_shell_timeout.enabled
         editor.add({
           name,
           // With full_codemode, shell is allowed in Code Mode and pinned so the catalog always lists it.
@@ -801,8 +846,10 @@ export const Plugin = {
             ? {
                 codemode: {
                   pinned: true,
-                  description: description(shellName, true),
-                  input: CodeModeInput,
+                  description: description(shellName, true, codeModeTimeout),
+                  ...(codeModeTimeout
+                    ? { input: CodeModeTimeoutInput, output: CodeModeOutput }
+                    : { input: CodeModeInput }),
                 },
               }
             : { codemode: false },
