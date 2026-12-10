@@ -58,7 +58,11 @@ const description = (shell?: string, codeMode = false, codeModeTimeout = false) 
     "Rely on automatic truncation unless filtering the output is more useful.",
     // Code Mode has no background parameter, and no timeout without codemode_shell_timeout.
     ...(codeMode
-      ? [codeModeTimeout ? "A command still running after its timeout is stopped." : "Commands run until they exit."]
+      ? [
+          codeModeTimeout
+            ? "A command still running after its timeout is stopped and the call throws."
+            : "Commands run until they exit.",
+        ]
       : [
           "Commands still running after their timeout move to the background.",
           "Background commands return immediately, and you will be notified when they complete.",
@@ -86,7 +90,7 @@ const CodeModeInput = Schema.Struct(Struct.omit(Input.fields, ["timeout", "backg
 const CodeModeTimeoutInput = Schema.Struct({
   ...CodeModeInput.fields,
   timeout: Schema.optionalKey(NonNegativeInt).annotate({
-    description: `Stops the command after this many milliseconds (default ${CODEMODE_TIMEOUT_MS}, max ${CODEMODE_MAX_TIMEOUT_MS}).`,
+    description: `Stops the command and throws after this many milliseconds (default ${CODEMODE_TIMEOUT_MS}, max ${CODEMODE_MAX_TIMEOUT_MS}).`,
   }),
 })
 
@@ -111,9 +115,6 @@ const StructuredOutput = Schema.Struct({
     description: "Process ID while the command is running in the background",
   }),
   wallTimeSeconds: Schema.Number.annotate({ description: "Seconds since the command started" }),
-  timedOut: Schema.optionalKey(Schema.Literal(true)).annotate({
-    description: "Present when the command was stopped at its timeout; output holds what it printed until then",
-  }),
   output: Schema.String.annotate({
     description:
       "Combined stdout and stderr as one string; there are no separate stdout or stderr fields. While shellID is present it is a notice instead, and the full output streams to fullOutputPath.",
@@ -155,12 +156,11 @@ const resultMessages = (output: Output, timeout?: number) => {
   return [output.output || ShellResult.noOutput(output.exit), ...(notice ? [notice] : [])]
 }
 
-const toolResult = (output: Output, timeout?: number, warning?: string) => {
+const toolResult = (output: Output, timeout?: number) => {
   return {
     output: {
       ...Struct.omit(output, ["exit", "status", "truncated", "timeout"]),
       exitCode: output.exit ?? null,
-      ...(output.timeout ? { timedOut: true as const } : {}),
     },
     content: resultMessages(output, timeout).map((text) => ({
       type: "text" as const,
@@ -171,18 +171,21 @@ const toolResult = (output: Output, timeout?: number, warning?: string) => {
       ...ShellResult.metadata(output),
       ...(output.shellID !== undefined ? { shellID: output.shellID } : {}),
       ...(output.pid !== undefined ? { pid: output.pid } : {}),
-      // Code Mode lists it under the execute result's warnings, so the model sees it whatever the script returns.
-      ...(warning !== undefined ? { warning } : {}),
     },
   }
 }
 
-// What Code Mode tells the model about a command its timeout stopped.
-const timeoutWarning = (command: string, timeout: number) => {
+// The error a Code Mode or automation call throws once its timeout stopped the command.
+const timedOut = (command: string, timeout: number, output: Output) => {
   const line = command.trim().split("\n")[0] ?? ""
   const shown = line.length > 80 ? `${line.slice(0, 80)}…` : line
-  const limit = timeout >= CODEMODE_MAX_TIMEOUT_MS ? " (the maximum)" : ""
-  return `\`${shown}\` was stopped at its ${timeout / 1_000}-second timeout${limit}; its result has timedOut: true and the output so far.`
+  return [
+    timeout >= CODEMODE_MAX_TIMEOUT_MS
+      ? `\`${shown}\` was stopped at its ${timeout / 1_000}-second timeout, the maximum.`
+      : `\`${shown}\` was stopped at its ${timeout / 1_000}-second timeout. If it needs longer, pass a larger timeout (max ${CODEMODE_MAX_TIMEOUT_MS}).`,
+    output.output ? `Output so far:\n${output.output.replace(/\n$/, "")}` : "It printed nothing.",
+    ...(output.fullOutputPath ? [`Full output: ${output.fullOutputPath}`] : []),
+  ].join("\n\n")
 }
 
 const wallTimeSeconds = (time: ShellSchema.Time, end: number) => Math.max(0, end - time.started) / 1_000
@@ -537,8 +540,8 @@ export const Plugin = {
           ? (requested ?? 0)
           : requested || DEFAULT_TIMEOUT_MS
       const finalTimeout = { value: timeout }
-      // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the command,
-      // and the command gets no job the session could move to the background or be told about.
+      // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the command
+      // and fails the call, and the command gets no job the session could move to the background or be told about.
       const timeoutBackgrounds = !stops && context.automation === undefined
       // The data, as soon as the command exists: an interrupt delivered as start returns would otherwise leave the
       // command running with nothing to wait on or cancel it.
@@ -687,13 +690,10 @@ export const Plugin = {
         const output = yield* (entry === undefined ? reconnect(data) : settle(data, entry, context, timeout)).pipe(
           Effect.ensuring(release(data.shellID)),
         )
-        return toolResult(
-          output,
-          timeout.value,
-          context.codemode === true && "timeout" in output && output.timeout
-            ? timeoutWarning(data.command, timeout.value)
-            : undefined,
-        )
+        // A Code Mode or automation command its timeout stopped fails the call; the script may catch it.
+        if ((context.codemode === true || data.automation) && "timeout" in output && output.timeout)
+          return yield* new ToolFailure({ message: timedOut(data.command, timeout.value, output) })
+        return toolResult(output, timeout.value)
       }).pipe(
         // Shell spans, including the job that waits for a backgrounded command, name the call that started them.
         Effect.annotateSpans({

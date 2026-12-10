@@ -1096,12 +1096,11 @@ describe("ShellTool", () => {
           )
           expect(pinned.map((entry) => entry.path)).toEqual(["shell"])
           expect(pinned[0]!.line).toContain("Execute a shell command and return its output.")
-          expect(pinned[0]!.line).toContain("A command still running after its timeout is stopped.")
+          expect(pinned[0]!.line).toContain("A command still running after its timeout is stopped and the call throws.")
           expect(pinned[0]!.line).toContain("timeout?:")
           expect(pinned[0]!.line).toContain(
-            "Stops the command after this many milliseconds (default 600000, max 7200000).",
+            "Stops the command and throws after this many milliseconds (default 600000, max 7200000).",
           )
-          expect(pinned[0]!.line).toContain("timedOut?:")
           expect(pinned[0]!.line).not.toContain("background?:")
           expect(pinned[0]!.line).not.toContain("after their timeout move to the background")
           expect(pinned[0]!.line).not.toContain("Background commands return immediately")
@@ -1112,7 +1111,7 @@ describe("ShellTool", () => {
     }),
   )
 
-  codeModeIt.live("stops a Code Mode shell at its timeout and returns the output so far", () =>
+  codeModeIt.live("stops a Code Mode shell at its timeout and fails the call with the output so far", () =>
     withTempDir((tmp) => {
       reset()
       return withSession(tmp.path, (registry) =>
@@ -1123,11 +1122,9 @@ describe("ShellTool", () => {
           const result = yield* runScript(registry, "call-shell-timeout", {
             code: `return await tools.shell({ command: ${JSON.stringify(command)}, timeout: 200 })`,
           })
-          expect(result.status).toBe("completed")
-          const [value, warnings] = result.output.output.split("\n\nWarnings:\n")
-          expect(JSON.parse(value!)).toMatchObject({ timedOut: true, exitCode: null, output: "partial" })
-          expect(warnings).toBe(
-            `- [shell] \`${command}\` was stopped at its 0.2-second timeout; its result has timedOut: true and the output so far.`,
+          expect(result.output).toMatchObject({ error: true })
+          expect(result.output.output).toContain(
+            `\`${command}\` was stopped at its 0.2-second timeout. If it needs longer, pass a larger timeout (max 7200000).\n\nOutput so far:\npartial`,
           )
           if (isWindows) return
           // The call settles once the command's whole process group has exited.
@@ -2509,16 +2506,20 @@ describe("ShellTool", () => {
       })
     })
 
-  it.live("stops an automation's command at its timeout and returns the output so far", () =>
+  it.live("stops an automation's command at its timeout and fails the call", () =>
     withTempDir((tmp) => {
       reset()
       return withSession(tmp.path, (registry) =>
         Effect.gen(function* () {
           const result = yield* runAutomationCode(
             registry,
-            `return await tools.shell({ command: ${JSON.stringify(idleCommand)}, timeout: 50 })`,
+            `try { await tools.shell({ command: ${JSON.stringify(idleCommand)}, timeout: 50 }); return "finished" }
+             catch (error) { return error.message }`,
           )
-          expect(result).toMatchObject({ ok: true, value: { timedOut: true, exitCode: null, output: "" } })
+          expect(result).toMatchObject({
+            ok: true,
+            value: expect.stringContaining(`\`${idleCommand}\` was stopped at its 0.05-second timeout.`),
+          })
           const shell = yield* Shell.Service
           expect(yield* shell.list()).toEqual([])
         }),
